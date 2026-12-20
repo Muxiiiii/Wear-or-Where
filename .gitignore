@@ -1,0 +1,80 @@
+# ============================================================================
+# Wear or Where? — .gitignore
+# This repository is PUBLIC. When in doubt, ignore it and ask.
+# ============================================================================
+
+# ---- Secrets & environment ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+**/service-account*.json
+**/*credentials*.json
+
+# ---- Private data: never commit real photos, exports or backups ----
+/private/
+/data/
+/exports/
+/backups/
+*.dump
+*.backup
+*.sql.gz
+supabase/.temp/
+supabase/.branches/
+supabase/seed.local.sql
+# Real photos should never be in the repo. Test images go in tests/fixtures/
+# and must be fictional/CC0; add them explicitly with care.
+*.heic
+*.HEIC
+
+# ---- Dependencies ----
+node_modules/
+.pnpm-store/
+
+# ---- Next.js / build ----
+.next/
+out/
+build/
+dist/
+*.tsbuildinfo
+next-env.d.ts
+
+# ---- Vercel ----
+.vercel
+
+# ---- PWA build artifacts (generated service worker) ----
+public/sw.js
+public/sw.js.map
+public/swe-worker-*.js
+public/workbox-*.js
+
+# ---- Tests ----
+coverage/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# ---- Logs ----
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.log
+
+# ---- OS / editor ----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+
+# ---- Local AI tool state (keep shared rules, ignore personal state) ----
+.claude/settings.local.json
+.cursor/*
+!.cursor/rules/
