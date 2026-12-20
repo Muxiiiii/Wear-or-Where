@@ -1,0 +1,13 @@
+.next
+out
+build
+dist
+coverage
+node_modules
+package-lock.json
+next-env.d.ts
+docs
+supabase
+AGENTS.md
+CLAUDE.md
+README.md
