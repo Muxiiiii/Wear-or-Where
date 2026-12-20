@@ -12,7 +12,8 @@ begin;
 
 insert into auth.users (id, email) values
   ('00000000-0000-0000-0000-00000000000a', 'alice@example.test'),
-  ('00000000-0000-0000-0000-00000000000b', 'bob@example.test');
+  ('00000000-0000-0000-0000-00000000000b', 'bob@example.test'),
+  ('00000000-0000-0000-0000-00000000000c', 'carol@example.test');
 
 -- ---------- act as Alice ----------
 set local role authenticated;
@@ -25,7 +26,9 @@ begin
   select count(*) into n from public.profiles;             assert n = 1, 'alice sees own profile';
   select count(*) into n from public.rooms;                assert n = 1, 'alice has starter room';
 
-  -- Every real item has its own id and earns 1 point, including two IDENTICAL items.
+  -- Every real item has its own id and earns 1 point, including two IDENTICAL
+  -- items (the "is this another identical item?" confirmation happens in the UI;
+  -- the database allows and rewards both).
   insert into public.garments (id, category, name, colors, source) values
     ('00000000-0000-0000-0000-0000000000e1', 'top', 'Fictional White Tee', array['white'], 'manual'),
     ('00000000-0000-0000-0000-0000000000e2', 'top', 'Fictional White Tee', array['white'], 'manual');
@@ -190,6 +193,66 @@ begin
     assert false, 'second claim must fail (milestone already used)';
   exception when raise_exception then null;
   end;
+end $$;
+
+-- ---------- boundaries: 1 point / item, 10 points = 1 star, 5 stars = 1 room (as Carol) ----------
+reset role;
+set local role authenticated;
+select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-00000000000c', true);
+
+do $$
+declare
+  r public.reward_summary;
+  i int;
+begin
+  select * into r from public.reward_summary;
+  assert r.item_points = 0 and r.stars = 0 and r.points_to_next_star = 10
+     and r.room_credits = 0 and r.stars_to_next_room_credit = 5, 'new user starts at zero';
+
+  for i in 1..51 loop
+    insert into public.garments (category, name, source)
+    values ('accessory', 'Boundary Item ' || i, 'manual');
+
+    select * into r from public.reward_summary;
+    assert r.item_points = i, format('item %s = %s points', i, i);
+
+    if i = 9 then
+      assert r.stars = 0 and r.points_to_next_star = 1, '9 items: 0 stars, 1 point to next star';
+    elsif i = 10 then
+      assert r.stars = 1 and r.points_to_next_star = 10, '10 items: 1 star';
+    elsif i = 49 then
+      assert r.stars = 4 and r.points_to_next_star = 1
+         and r.room_credits = 0 and r.stars_to_next_room_credit = 1, '49 items: 4 stars, no room yet';
+      begin
+        perform public.claim_room('shoe_room');
+        assert false, 'cannot claim a room at 49 items';
+      exception when raise_exception then null;
+      end;
+    elsif i = 50 then
+      assert r.stars = 5 and r.room_credits = 1 and r.room_credits_available = 1
+         and r.stars_to_next_room_credit = 5, '50 items: 5 stars, 1 room credit';
+      perform public.claim_room('shoe_room');
+      select * into r from public.reward_summary;
+      assert r.stars = 5 and r.rooms_claimed = 1 and r.room_credits_available = 0,
+             'claiming keeps stars, uses the credit';
+    elsif i = 51 then
+      assert r.stars = 5 and r.points_to_next_star = 9 and r.room_credits_available = 0,
+             '51 items: still 5 stars, credit already used';
+      begin
+        perform public.claim_room('jewelry_room');
+        assert false, 'the same room credit cannot be used twice';
+      exception when raise_exception then null;
+      end;
+    end if;
+  end loop;
+
+  -- Deleting, archiving and restoring at the boundary never changes totals
+  delete from public.garments where name = 'Boundary Item 51';
+  update public.garments set archived_at = now() where name = 'Boundary Item 50';
+  update public.garments set archived_at = null  where name = 'Boundary Item 50';
+  update public.garments set name = 'Boundary Item 50 renamed' where name = 'Boundary Item 50';
+  select * into r from public.reward_summary;
+  assert r.item_points = 51 and r.stars = 5, 'delete / archive / restore / edit keep 51 points';
 end $$;
 
 select 'ALL RLS/REWARD TESTS PASSED' as result;

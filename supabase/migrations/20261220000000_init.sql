@@ -169,8 +169,10 @@ create index feedback_user_created_idx on public.feedback (user_id, created_at d
 --                     the app should offer "restore" instead).
 --                     Matching an ACTIVE item is allowed (identical twins):
 --                     the app only asks the user to confirm.
---    Conversion     : points -> stars -> room credits, see reward_rules().
---                     Unlocking a room never spends stars.
+--    Conversion     : 1 eligible new item = 1 point; 10 points = 1 star;
+--                     5 stars = 1 room credit (see reward_rules()).
+--                     Unlocking a room never spends stars; each credit
+--                     (milestone) can be used once.
 -- -----------------------------------------------------------------------------
 
 -- Single place for the conversion numbers. Change = one small migration.
@@ -317,18 +319,6 @@ create trigger garments_track_edit
   after update of content_hash, phash, category, subcategory, name, colors on public.garments
   for each row execute function public.track_garment_edit();
 
--- Derived totals. security_invoker makes the view obey the caller's RLS.
-create view public.reward_summary
-with (security_invoker = true)
-as
-select
-  l.user_id,
-  sum(l.points)::int                                              as item_points,
-  (sum(l.points)::int / r.points_per_star)                        as stars,
-  (sum(l.points)::int / r.points_per_star / r.stars_per_room)     as room_credits
-from public.reward_ledger l
-cross join public.reward_rules() r
-group by l.user_id, r.points_per_star, r.stars_per_room;
 -- -----------------------------------------------------------------------------
 -- 5. rooms — the 2.5D home. Layout JSON is renderer-agnostic.
 --    milestone 0 = starter room (free). milestone n = unlocked by the n-th
@@ -392,6 +382,37 @@ begin
   return v_room;
 end;
 $$;
+
+-- -----------------------------------------------------------------------------
+-- 5b. reward_summary — points, stars, room credits and progress for the
+--     "next star / next room" UI. One row per user (driven by profiles), so a
+--     new user sees zeros. security_invoker = the caller's RLS applies.
+-- -----------------------------------------------------------------------------
+
+create view public.reward_summary
+with (security_invoker = true)
+as
+select
+  p.user_id,
+  pts.item_points,
+  pts.item_points / r.points_per_star                                   as stars,
+  r.points_per_star - pts.item_points % r.points_per_star               as points_to_next_star,
+  pts.item_points / r.points_per_star / r.stars_per_room                as room_credits,
+  rm.rooms_claimed,
+  pts.item_points / r.points_per_star / r.stars_per_room - rm.rooms_claimed
+                                                                        as room_credits_available,
+  r.stars_per_room - (pts.item_points / r.points_per_star) % r.stars_per_room
+                                                                        as stars_to_next_room_credit
+from public.profiles p
+cross join public.reward_rules() r
+cross join lateral (
+  select coalesce(sum(l.points), 0)::int as item_points
+  from public.reward_ledger l where l.user_id = p.user_id
+) pts
+cross join lateral (
+  select count(*)::int as rooms_claimed
+  from public.rooms x where x.user_id = p.user_id and x.milestone > 0
+) rm;
 
 -- -----------------------------------------------------------------------------
 -- 6. weather_cache — shared, contains no personal data. Server-only.
