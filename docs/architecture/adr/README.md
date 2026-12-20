@@ -29,7 +29,7 @@ ADR 是“为什么这样做”的简短记录。代码会变，但几个月后�
 | [0002](0002-supabase-free-dev-prod.md) | Supabase Free：dev / prod 两个项目，本地开发直连 dev | 已接受（v0.2） |
 | [0003](0003-owner-only-access.md) | 仅本人访问：邮箱验证码 + 关闭注册 + 白名单 + RLS | 已接受 |
 | [0004](0004-private-photo-storage.md) | 照片私有存储、签名链接、去 EXIF、可永久删除 | 已接受 |
-| [0005](0005-reward-ledger.md) | 星星奖励：按物品计奖一次 + 指纹识别重新录入 | 已接受（星星换算比例待确认） |
+| [0005](0005-reward-ledger.md) | 星星奖励：按物品计奖一次 + 指纹识别重新录入 | 已接受 |
 | [0006](0006-ai-service-layer.md) | AI Service Layer：默认关闭、多供应商、服务端预算 | 已接受 |
 | [0007](0007-license-policy.md) | 依赖、模型与素材的许可证政策 | 已接受 |
 | [0008](0008-2-5d-home-css-isometric.md) | 2.5D 家园：CSS 等距 + 与渲染无关的布局 JSON | 已接受（v0.2） |
