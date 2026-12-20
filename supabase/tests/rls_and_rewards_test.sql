@@ -86,37 +86,69 @@ begin
   insert into public.garments (category, name, source) values ('hat', '  fictional   CAP ', 'manual');
   select item_points into n from public.reward_summary;    assert n = 3, 're-entry of archived item earns 0';
 
+  -- User explicitly confirms "this is ANOTHER new item" (bought a second one): earns 1
+  insert into public.garments (id, category, name, source, confirmed_distinct_item)
+  values ('00000000-0000-0000-0000-0000000000e7', 'hat', 'Fictional Cap', 'manual', true);
+  select item_points into n from public.reward_summary;    assert n = 4, 'confirmed new identical item earns 1';
+  select count(*) into n from public.reward_ledger
+   where garment_id = '00000000-0000-0000-0000-0000000000e7' and reason = 'confirmed_new_item';
+  assert n = 1, 'ledger records the confirmation';
+  -- ...and the confirmation cannot be added or removed afterwards
+  begin
+    update public.garments set confirmed_distinct_item = false
+     where id = '00000000-0000-0000-0000-0000000000e7';
+    assert false, 'confirmation flag must not be updatable';
+  exception when insufficient_privilege then null;
+  end;
+  delete from public.garments where id = '00000000-0000-0000-0000-0000000000e7';
+  select item_points into n from public.reward_summary;    assert n = 4, 'deleting the confirmed item keeps points';
+
   -- Permanent delete keeps points; re-adding the same photo earns 0
   insert into public.garments (id, category, source, image_original_path, content_hash)
   values ('00000000-0000-0000-0000-0000000000e4', 'shoes', 'flat',
           '00000000-0000-0000-0000-00000000000a/e4/original.webp', repeat('a', 64));
-  select item_points into n from public.reward_summary;    assert n = 4, 'new photo item earns';
+  select item_points into n from public.reward_summary;    assert n = 5, 'new photo item earns';
   delete from public.garments where id = '00000000-0000-0000-0000-0000000000e4';
-  select item_points into n from public.reward_summary;    assert n = 4, 'permanent delete does not deduct';
+  select item_points into n from public.reward_summary;    assert n = 5, 'permanent delete does not deduct';
   insert into public.garments (category, source, image_original_path, content_hash)
   values ('shoes', 'flat', '00000000-0000-0000-0000-00000000000a/e5/original.webp', repeat('a', 64));
-  select item_points into n from public.reward_summary;    assert n = 4, 're-uploaded deleted photo earns 0';
+  select item_points into n from public.reward_summary;    assert n = 5, 're-uploaded deleted photo earns 0';
+
+  -- PERMANENTLY deleted item + user confirms "another new item" (same photo): earns 1,
+  -- and a double submit of that confirmed save is still rewarded once
+  insert into public.garments (id, category, source, image_original_path, content_hash, confirmed_distinct_item)
+  values ('00000000-0000-0000-0000-0000000000e8', 'shoes', 'flat',
+          '00000000-0000-0000-0000-00000000000a/e8/original.webp', repeat('a', 64), true);
+  begin
+    insert into public.garments (id, category, source, image_original_path, content_hash, confirmed_distinct_item)
+    values ('00000000-0000-0000-0000-0000000000e8', 'shoes', 'flat',
+            '00000000-0000-0000-0000-00000000000a/e8/original.webp', repeat('a', 64), true);
+    assert false, 'confirmed double submit must fail on primary key';
+  exception when unique_violation then null;
+  end;
+  select item_points into n from public.reward_summary;    assert n = 6, 'confirmed re-entry of deleted item earns 1, once';
+  delete from public.garments where id = '00000000-0000-0000-0000-0000000000e8';
 
   -- A photo added later by an edit is still remembered after deletion
   delete from public.garments where id = '00000000-0000-0000-0000-0000000000e1';
   insert into public.garments (category, source, image_original_path, content_hash)
   values ('outerwear', 'flat', '00000000-0000-0000-0000-00000000000a/e6/original.webp', repeat('c', 64));
-  select item_points into n from public.reward_summary;    assert n = 4, 'photo added by edit is remembered';
+  select item_points into n from public.reward_summary;    assert n = 6, 'photo added by edit is remembered';
 
   -- Re-adding the same id after permanent delete never earns again
   insert into public.garments (id, category, name, source)
   values ('00000000-0000-0000-0000-0000000000e4', 'bag', 'Fictional Tote', 'manual');
-  select item_points into n from public.reward_summary;    assert n = 4, 'same id is rewarded only once ever';
+  select item_points into n from public.reward_summary;    assert n = 6, 'same id is rewarded only once ever';
 
   -- Accepted gap: brand-new photo + brand-new name earns 1
   insert into public.garments (category, name, source) values ('shoes', 'Fictional Boots', 'manual');
-  select item_points into n from public.reward_summary;    assert n = 5, 'genuinely new entry earns';
+  select item_points into n from public.reward_summary;    assert n = 7, 'genuinely new entry earns';
 
   -- Unnamed manual items are never treated as re-entries
   insert into public.garments (category, colors, source) values ('scarf', array['red'], 'manual');
   delete from public.garments where category = 'scarf';
   insert into public.garments (category, colors, source) values ('scarf', array['red'], 'manual');
-  select item_points into n from public.reward_summary;    assert n = 7, 'unnamed items are not matched';
+  select item_points into n from public.reward_summary;    assert n = 9, 'unnamed items are not matched';
 
   -- Stable identity: id / user_id cannot be changed by the client
   begin
@@ -251,7 +283,7 @@ end $$;
 reset role;
 insert into public.garments (user_id, category, name, source)
 select '00000000-0000-0000-0000-00000000000a', 'accessory', 'Fictional Item ' || g, 'manual'
-from generate_series(1, 43) g;   -- 7 + 43 = 50 points => 5 stars => 1 room credit
+from generate_series(1, 41) g;   -- 9 + 41 = 50 points => 5 stars => 1 room credit
 
 set local role authenticated;
 select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-00000000000a', true);

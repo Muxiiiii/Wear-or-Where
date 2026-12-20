@@ -85,6 +85,10 @@ create table public.garments (
   content_hash        text check (content_hash ~ '^[0-9a-f]{64}$'),
   -- Perceptual hash, used only to *warn* about likely duplicates.
   phash               text check (char_length(phash) <= 64),
+  -- Set at creation only, when the user answered "this is ANOTHER new item"
+  -- (not "restore the old one") to a match with an archived/deleted item.
+  -- Not updatable afterwards (no column grant + identity trigger).
+  confirmed_distinct_item boolean not null default false,
   attributes_source   text not null default 'manual'
                         check (attributes_source in ('manual', 'ai_suggested_confirmed')),
   -- Soft delete ("移出衣橱"). Default way to remove an item: restorable,
@@ -121,8 +125,9 @@ as $$
 begin
   if new.id is distinct from old.id
      or new.user_id is distinct from old.user_id
-     or new.created_at is distinct from old.created_at then
-    raise exception 'garment identity (id, user_id, created_at) cannot be changed'
+     or new.created_at is distinct from old.created_at
+     or new.confirmed_distinct_item is distinct from old.confirmed_distinct_item then
+    raise exception 'garment identity (id, user_id, created_at, confirmed_distinct_item) cannot be changed'
       using errcode = '42501';
   end if;
   return new;
@@ -190,8 +195,11 @@ create index feedback_user_created_idx on public.feedback (user_id, created_at d
 --                     another row. Deleting never removes points.
 --    Eligibility    : a new item earns 1 point, unless one of its exact
 --                     fingerprints matches an item that is archived or was
---                     permanently deleted (then it is a "re-entry" and earns 0;
---                     the app should offer "restore" instead).
+--                     permanently deleted. Then the app asks the user:
+--                       "restore the old item"  -> no new row, 0 points;
+--                       "this is another new item" -> new row created with
+--                       confirmed_distinct_item = true -> 1 point.
+--                     A re-entry saved WITHOUT that confirmation earns 0.
 --                     Matching an ACTIVE item is allowed (identical twins):
 --                     the app only asks the user to confirm.
 --    Conversion     : 1 eligible new item = 1 point; 10 points = 1 star;
@@ -276,7 +284,10 @@ create table public.reward_ledger (
   -- must survive permanent deletion of the garment.
   garment_id  uuid not null,
   points      smallint not null check (points in (0, 1)),
-  reason      text not null check (reason in ('new_item', 're_entry_of_removed_item')),
+  reason      text not null check (reason in (
+                'new_item',                  -- no match with a removed item
+                'confirmed_new_item',        -- matched a removed item; user confirmed "another new item"
+                're_entry_of_removed_item')),-- matched a removed item; not confirmed => 0 points
   created_at  timestamptz not null default now(),
   -- THE guarantee: at most one reward decision per item, ever.
   constraint reward_ledger_once_per_item unique (user_id, garment_id)
@@ -313,8 +324,12 @@ begin
   insert into public.reward_ledger (user_id, garment_id, points, reason)
   values (
     new.user_id, new.id,
-    case when v_reentry then 0 else 1 end,
-    case when v_reentry then 're_entry_of_removed_item' else 'new_item' end
+    case when v_reentry and not new.confirmed_distinct_item then 0 else 1 end,
+    case
+      when not v_reentry               then 'new_item'
+      when new.confirmed_distinct_item then 'confirmed_new_item'
+      else 're_entry_of_removed_item'
+    end
   )
   on conflict (user_id, garment_id) do nothing;
 
