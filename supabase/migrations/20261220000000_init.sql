@@ -60,6 +60,8 @@ create trigger profiles_set_updated_at
 -- -----------------------------------------------------------------------------
 
 create table public.garments (
+  -- The app generates this id in the browser BEFORE submitting, so a retried
+  -- or double-clicked save reuses the same id (idempotency key).
   id                  uuid primary key default gen_random_uuid(),
   user_id             uuid not null default auth.uid() references auth.users (id) on delete cascade,
   category            text not null check (category in (
@@ -79,13 +81,15 @@ create table public.garments (
   image_cutout_path   text,
   image_thumb_path    text,
   -- SHA-256 (hex) of the original file bytes, computed in the browser
-  -- before re-encoding. Used to avoid double rewards for the same photo.
+  -- before re-encoding. Used as an exact fingerprint (see section 4).
   content_hash        text check (content_hash ~ '^[0-9a-f]{64}$'),
   -- Perceptual hash, used only to *warn* about likely duplicates.
   phash               text check (char_length(phash) <= 64),
   attributes_source   text not null default 'manual'
                         check (attributes_source in ('manual', 'ai_suggested_confirmed')),
-  archived_at         timestamptz,            -- soft delete ("移出衣橱")
+  -- Soft delete ("移出衣橱"). Default way to remove an item: restorable,
+  -- and restoring never earns another reward. Permanent delete = DELETE row.
+  archived_at         timestamptz,
   created_at          timestamptz not null default now(),
   updated_at          timestamptz not null default now(),
   constraint garments_temp_range check (temp_min_c is null or temp_max_c is null or temp_min_c <= temp_max_c),
@@ -152,30 +156,56 @@ create table public.feedback (
 create index feedback_user_created_idx on public.feedback (user_id, created_at desc);
 
 -- -----------------------------------------------------------------------------
--- 4. Rewards — append-only ledger
---    1 valid item = 1 point; 10 points = 1 star; 5 stars = 1 room credit.
---    Stars and credits are *derived*, never stored, so they cannot drift.
+-- 4. Rewards
+--
+--    Item identity  : every real item is its own garments row with a stable id
+--                     (two identical shirts = two rows = two ids).
+--    Reward unit    : one ledger row per garment id, written ONCE, when the row
+--                     is first inserted. Edits, archive and restore never write
+--                     another row. Deleting never removes points.
+--    Eligibility    : a new item earns 1 point, unless one of its exact
+--                     fingerprints matches an item that is archived or was
+--                     permanently deleted (then it is a "re-entry" and earns 0;
+--                     the app should offer "restore" instead).
+--                     Matching an ACTIVE item is allowed (identical twins):
+--                     the app only asks the user to confirm.
+--    Conversion     : points -> stars -> room credits, see reward_rules().
+--                     Unlocking a room never spends stars.
 -- -----------------------------------------------------------------------------
 
-create table public.reward_ledger (
+-- Single place for the conversion numbers. Change = one small migration.
+create or replace function public.reward_rules()
+returns table (points_per_star int, stars_per_room int)
+language sql
+immutable
+set search_path = ''
+as $$
+  select 10, 5;
+$$;
+
+-- Fingerprints are one-way hashes kept even after an item is deleted, so a
+-- deleted item can be recognised when it is entered again. No photos, no text.
+-- garment_id has no FK on purpose: the row must survive permanent deletion.
+create table public.garment_fingerprints (
   id          bigint generated always as identity primary key,
   user_id     uuid not null references auth.users (id) on delete cascade,
-  -- 'img:<sha256 of original photo>' or 'manual:<sha256 of normalized attributes>'
-  dedupe_key  text not null,
-  garment_id  uuid references public.garments (id) on delete set null,
-  points      smallint not null default 1 check (points = 1),
-  reason      text not null default 'garment_added' check (reason in ('garment_added')),
+  garment_id  uuid not null,
+  kind        text not null check (kind in ('photo_sha256', 'photo_phash', 'attrs_sha256')),
+  value       text not null check (char_length(value) between 8 and 128),
   created_at  timestamptz not null default now(),
-  constraint reward_ledger_once_per_item unique (user_id, dedupe_key)
+  constraint garment_fingerprints_unique unique (user_id, garment_id, kind, value)
 );
 
--- Builds the de-duplication key for a garment.
-create or replace function public.garment_reward_key(
-  p_content_hash text,
-  p_category     text,
-  p_subcategory  text,
-  p_name         text,
-  p_colors       text[]
+create index garment_fingerprints_lookup_idx on public.garment_fingerprints (user_id, kind, value);
+
+-- Normalized "category | subcategory | name | colors" hash for exact matching.
+-- Returns null when the item has no name: unnamed items are too generic to
+-- match reliably, so they are never treated as re-entries.
+create or replace function public.garment_attrs_hash(
+  p_category    text,
+  p_subcategory text,
+  p_name        text,
+  p_colors      text[]
 )
 returns text
 language sql
@@ -183,57 +213,122 @@ immutable
 set search_path = ''
 as $$
   select case
-    when p_content_hash is not null then 'img:' || p_content_hash
-    else 'manual:' || encode(
-      pg_catalog.sha256(convert_to(
-        lower(btrim(p_category)) || '|' ||
-        lower(coalesce(btrim(p_subcategory), '')) || '|' ||
-        lower(regexp_replace(coalesce(btrim(p_name), ''), '\s+', ' ', 'g')) || '|' ||
-        coalesce((select string_agg(lower(btrim(c)), ',' order by lower(btrim(c)))
-                  from unnest(p_colors) as c), ''),
-        'UTF8')),
-      'hex')
+    when nullif(btrim(coalesce(p_name, '')), '') is null then null
+    else encode(pg_catalog.sha256(convert_to(
+      lower(btrim(p_category)) || '|' ||
+      lower(coalesce(btrim(p_subcategory), '')) || '|' ||
+      lower(regexp_replace(btrim(p_name), '\s+', ' ', 'g')) || '|' ||
+      coalesce((select string_agg(lower(btrim(c)), ',' order by lower(btrim(c)))
+                from unnest(p_colors) as c), ''),
+      'UTF8')), 'hex')
   end;
 $$;
 
--- Awards a point when a garment is saved. Runs as the table owner so the
--- client never needs write access to reward_ledger. ON CONFLICT DO NOTHING
--- means re-uploading the same photo, or deleting and re-adding the same item,
--- never earns a second point.
-create or replace function public.award_garment_point()
+-- Records the current fingerprints of a garment (idempotent).
+create or replace function public.record_garment_fingerprints(g public.garments)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  insert into public.garment_fingerprints (user_id, garment_id, kind, value)
+  select g.user_id, g.id, f.kind, f.value
+  from (values
+    ('photo_sha256', g.content_hash),
+    ('photo_phash',  g.phash),
+    ('attrs_sha256', public.garment_attrs_hash(g.category, g.subcategory, g.name, g.colors))
+  ) as f(kind, value)
+  where f.value is not null
+  on conflict (user_id, garment_id, kind, value) do nothing;
+$$;
+
+create table public.reward_ledger (
+  id          bigint generated always as identity primary key,
+  user_id     uuid not null references auth.users (id) on delete cascade,
+  -- No FK on purpose: the ledger row (and the "already rewarded" fact)
+  -- must survive permanent deletion of the garment.
+  garment_id  uuid not null,
+  points      smallint not null check (points in (0, 1)),
+  reason      text not null check (reason in ('new_item', 're_entry_of_removed_item')),
+  created_at  timestamptz not null default now(),
+  -- THE guarantee: at most one reward decision per item, ever.
+  constraint reward_ledger_once_per_item unique (user_id, garment_id)
+);
+
+-- Decides and records the reward for a newly inserted garment.
+-- Runs as table owner: the client has no write access to the ledger or
+-- fingerprints. Retried/duplicate submits reuse the same client-generated
+-- garment id, so they either fail on the primary key or hit ON CONFLICT here.
+create or replace function public.award_new_garment()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_attrs   text := public.garment_attrs_hash(new.category, new.subcategory, new.name, new.colors);
+  v_reentry boolean;
+begin
+  -- Exact match against fingerprints of items that are archived or deleted.
+  select exists (
+    select 1
+    from public.garment_fingerprints f
+    where f.user_id = new.user_id
+      and f.garment_id <> new.id
+      and ((f.kind = 'photo_sha256' and f.value = new.content_hash)
+        or (f.kind = 'attrs_sha256' and f.value = v_attrs))
+      and not exists (
+        select 1 from public.garments g
+        where g.id = f.garment_id and g.archived_at is null
+      )
+  ) into v_reentry;
+
+  insert into public.reward_ledger (user_id, garment_id, points, reason)
+  values (
+    new.user_id, new.id,
+    case when v_reentry then 0 else 1 end,
+    case when v_reentry then 're_entry_of_removed_item' else 'new_item' end
+  )
+  on conflict (user_id, garment_id) do nothing;
+
+  perform public.record_garment_fingerprints(new);
+  return new;
+end;
+$$;
+
+create trigger garments_award_new
+  after insert on public.garments
+  for each row execute function public.award_new_garment();
+
+-- Edits (new photo, new name/colors/category) add fingerprints but never points.
+create or replace function public.track_garment_edit()
 returns trigger
 language plpgsql
 security definer
 set search_path = ''
 as $$
 begin
-  insert into public.reward_ledger (user_id, dedupe_key, garment_id)
-  values (
-    new.user_id,
-    public.garment_reward_key(new.content_hash, new.category, new.subcategory, new.name, new.colors),
-    new.id
-  )
-  on conflict (user_id, dedupe_key) do nothing;
+  perform public.record_garment_fingerprints(new);
   return new;
 end;
 $$;
 
-create trigger garments_award_point
-  after insert on public.garments
-  for each row execute function public.award_garment_point();
+create trigger garments_track_edit
+  after update of content_hash, phash, category, subcategory, name, colors on public.garments
+  for each row execute function public.track_garment_edit();
 
 -- Derived totals. security_invoker makes the view obey the caller's RLS.
 create view public.reward_summary
 with (security_invoker = true)
 as
 select
-  user_id,
-  count(*)::int                    as item_points,
-  (count(*) / 10)::int             as stars,
-  (count(*) / 10 / 5)::int         as room_credits
-from public.reward_ledger
-group by user_id;
-
+  l.user_id,
+  sum(l.points)::int                                              as item_points,
+  (sum(l.points)::int / r.points_per_star)                        as stars,
+  (sum(l.points)::int / r.points_per_star / r.stars_per_room)     as room_credits
+from public.reward_ledger l
+cross join public.reward_rules() r
+group by l.user_id, r.points_per_star, r.stars_per_room;
 -- -----------------------------------------------------------------------------
 -- 5. rooms — the 2.5D home. Layout JSON is renderer-agnostic.
 --    milestone 0 = starter room (free). milestone n = unlocked by the n-th
@@ -277,8 +372,11 @@ begin
   -- Serialize concurrent claims for this user.
   perform pg_advisory_xact_lock(hashtextextended(v_user::text, 0));
 
-  select coalesce((count(*) / 10 / 5)::int, 0) into v_credits
-  from public.reward_ledger where user_id = v_user;
+  select coalesce(sum(l.points)::int, 0) / r.points_per_star / r.stars_per_room
+    into v_credits
+  from public.reward_rules() r
+  left join public.reward_ledger l on l.user_id = v_user
+  group by r.points_per_star, r.stars_per_room;
 
   select coalesce(max(milestone), 0) into v_claimed
   from public.rooms where user_id = v_user and milestone > 0;
@@ -379,6 +477,7 @@ alter table public.outfits       enable row level security;
 alter table public.outfit_items  enable row level security;
 alter table public.feedback      enable row level security;
 alter table public.reward_ledger enable row level security;
+alter table public.garment_fingerprints enable row level security;
 alter table public.rooms         enable row level security;
 alter table public.weather_cache enable row level security;
 alter table public.ai_usage      enable row level security;
@@ -397,13 +496,15 @@ grant select, insert, update, delete on public.outfit_items  to authenticated;
 grant select, insert, delete         on public.feedback      to authenticated;
 grant select                         on public.reward_ledger to authenticated;
 grant select                         on public.reward_summary to authenticated;
+grant select                         on public.garment_fingerprints to authenticated;
 grant select                         on public.rooms         to authenticated;
 grant update (name, layout)          on public.rooms         to authenticated;
 grant select                         on public.ai_usage      to authenticated;
 grant select                         on public.ai_results    to authenticated;
 -- weather_cache: no grants. Server code uses service_role.
 
-grant execute on function public.claim_room(text) to authenticated;
+grant execute on function public.claim_room(text)  to authenticated;
+grant execute on function public.reward_rules()    to authenticated;  -- used by reward_summary
 
 -- profiles
 create policy profiles_select_own on public.profiles
@@ -455,6 +556,10 @@ create policy feedback_delete_own on public.feedback
 
 -- reward_ledger: read-only for the owner; written only by the trigger.
 create policy reward_ledger_select_own on public.reward_ledger
+  for select to authenticated using (user_id = (select auth.uid()));
+
+-- garment_fingerprints: read-only for the owner (used for duplicate hints).
+create policy garment_fingerprints_select_own on public.garment_fingerprints
   for select to authenticated using (user_id = (select auth.uid()));
 
 -- rooms: read + rename/re-arrange own rooms; created only via claim_room().

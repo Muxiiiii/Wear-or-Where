@@ -5,6 +5,7 @@
 --   psql "$DEV_DB_URL" -v ON_ERROR_STOP=1 -f supabase/tests/rls_and_rewards_test.sql
 -- Everything runs inside one transaction and is rolled back at the end.
 -- Uses two fictional users (Alice / Bob). No real data.
+-- Each check maps to a confirmed rule in docs/architecture/adr/0005-reward-ledger.md
 -- =============================================================================
 
 begin;
@@ -18,38 +19,100 @@ set local role authenticated;
 select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-00000000000a', true);
 
 do $$
-declare n int; r record;
+declare n int;
 begin
   -- bootstrap trigger created profile + starter room
-  select count(*) into n from public.profiles;            assert n = 1, 'alice sees own profile';
-  select count(*) into n from public.rooms;               assert n = 1, 'alice has starter room';
+  select count(*) into n from public.profiles;             assert n = 1, 'alice sees own profile';
+  select count(*) into n from public.rooms;                assert n = 1, 'alice has starter room';
 
-  -- 12 manual items, one of them a duplicate of another (case/space differences)
-  insert into public.garments (category, name, colors, source)
-  select 'top', 'Fictional Tee ' || g, array['white'], 'manual' from generate_series(1, 11) g;
-  insert into public.garments (id, category, name, colors, source)
-  values ('00000000-0000-0000-0000-0000000000e1', 'top', '  fictional   tee 1 ', array['WHITE'], 'manual');
+  -- Every real item has its own id and earns 1 point, including two IDENTICAL items.
+  insert into public.garments (id, category, name, colors, source) values
+    ('00000000-0000-0000-0000-0000000000e1', 'top', 'Fictional White Tee', array['white'], 'manual'),
+    ('00000000-0000-0000-0000-0000000000e2', 'top', 'Fictional White Tee', array['white'], 'manual');
+  select count(*) into n from public.garments;             assert n = 2, 'twins are two items';
+  select item_points into n from public.reward_summary;    assert n = 2, 'twins both earn a point';
 
-  select count(*) into n from public.garments;            assert n = 12, '12 garments saved';
-  select item_points into n from public.reward_summary;   assert n = 11, 'duplicate manual item not rewarded';
-  select stars into n from public.reward_summary;         assert n = 1,  '11 points = 1 star';
+  -- Editing name / colors / category / photo never earns again
+  update public.garments
+     set name = 'Renamed Tee', colors = array['black'], category = 'outerwear',
+         content_hash = repeat('c', 64)
+   where id = '00000000-0000-0000-0000-0000000000e1';
+  select item_points into n from public.reward_summary;    assert n = 2, 'edits do not earn points';
 
-  -- photo item, then delete + re-add the same photo => no new point
-  insert into public.garments (category, source, image_original_path, content_hash)
-  values ('shoes', 'flat', '00000000-0000-0000-0000-00000000000a/x/original.webp', repeat('a', 64));
-  delete from public.garments where content_hash = repeat('a', 64);
-  insert into public.garments (category, source, image_original_path, content_hash)
-  values ('shoes', 'flat', '00000000-0000-0000-0000-00000000000a/y/original.webp', repeat('a', 64));
-  select item_points into n from public.reward_summary;   assert n = 12, 're-uploaded photo not rewarded twice';
-
-  -- client cannot write the ledger directly
+  -- The same save submitted twice (same client-generated id) is rewarded once
+  insert into public.garments (id, category, name, source)
+  values ('00000000-0000-0000-0000-0000000000e3', 'hat', 'Fictional Cap', 'manual');
   begin
-    insert into public.reward_ledger (user_id, dedupe_key) values (auth.uid(), 'cheat');
+    insert into public.garments (id, category, name, source)
+    values ('00000000-0000-0000-0000-0000000000e3', 'hat', 'Fictional Cap', 'manual');
+    assert false, 'duplicate submit must fail on primary key';
+  exception when unique_violation then null;
+  end;
+  select item_points into n from public.reward_summary;    assert n = 3, 'double submit rewarded once';
+
+  -- Archive (soft delete) then restore: nothing deducted, no new point
+  update public.garments set archived_at = now() where id = '00000000-0000-0000-0000-0000000000e3';
+  select item_points into n from public.reward_summary;    assert n = 3, 'archiving does not deduct';
+  update public.garments set archived_at = null where id = '00000000-0000-0000-0000-0000000000e3';
+  select item_points into n from public.reward_summary;    assert n = 3, 'restoring does not earn';
+
+  -- Re-entering an ARCHIVED item as a new row earns 0 (the app should offer restore)
+  update public.garments set archived_at = now() where id = '00000000-0000-0000-0000-0000000000e3';
+  insert into public.garments (category, name, source) values ('hat', '  fictional   CAP ', 'manual');
+  select item_points into n from public.reward_summary;    assert n = 3, 're-entry of archived item earns 0';
+
+  -- Permanent delete keeps points; re-adding the same photo earns 0
+  insert into public.garments (id, category, source, image_original_path, content_hash)
+  values ('00000000-0000-0000-0000-0000000000e4', 'shoes', 'flat',
+          '00000000-0000-0000-0000-00000000000a/e4/original.webp', repeat('a', 64));
+  select item_points into n from public.reward_summary;    assert n = 4, 'new photo item earns';
+  delete from public.garments where id = '00000000-0000-0000-0000-0000000000e4';
+  select item_points into n from public.reward_summary;    assert n = 4, 'permanent delete does not deduct';
+  insert into public.garments (category, source, image_original_path, content_hash)
+  values ('shoes', 'flat', '00000000-0000-0000-0000-00000000000a/e5/original.webp', repeat('a', 64));
+  select item_points into n from public.reward_summary;    assert n = 4, 're-uploaded deleted photo earns 0';
+
+  -- A photo added later by an edit is still remembered after deletion
+  delete from public.garments where id = '00000000-0000-0000-0000-0000000000e1';
+  insert into public.garments (category, source, image_original_path, content_hash)
+  values ('outerwear', 'flat', '00000000-0000-0000-0000-00000000000a/e6/original.webp', repeat('c', 64));
+  select item_points into n from public.reward_summary;    assert n = 4, 'photo added by edit is remembered';
+
+  -- Re-adding the same id after permanent delete never earns again
+  insert into public.garments (id, category, name, source)
+  values ('00000000-0000-0000-0000-0000000000e4', 'bag', 'Fictional Tote', 'manual');
+  select item_points into n from public.reward_summary;    assert n = 4, 'same id is rewarded only once ever';
+
+  -- Accepted gap: brand-new photo + brand-new name earns 1
+  insert into public.garments (category, name, source) values ('shoes', 'Fictional Boots', 'manual');
+  select item_points into n from public.reward_summary;    assert n = 5, 'genuinely new entry earns';
+
+  -- Unnamed manual items are never treated as re-entries
+  insert into public.garments (category, colors, source) values ('scarf', array['red'], 'manual');
+  delete from public.garments where category = 'scarf';
+  insert into public.garments (category, colors, source) values ('scarf', array['red'], 'manual');
+  select item_points into n from public.reward_summary;    assert n = 7, 'unnamed items are not matched';
+
+  -- Client cannot write the ledger or fingerprints directly
+  begin
+    insert into public.reward_ledger (user_id, garment_id, points, reason)
+    values (auth.uid(), gen_random_uuid(), 1, 'new_item');
     assert false, 'ledger insert should fail';
   exception when insufficient_privilege then null;
   end;
+  begin
+    insert into public.garment_fingerprints (user_id, garment_id, kind, value)
+    values (auth.uid(), gen_random_uuid(), 'photo_sha256', repeat('f', 64));
+    assert false, 'fingerprint insert should fail';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    update public.reward_ledger set points = 1;
+    assert false, 'ledger update should fail';
+  exception when insufficient_privilege then null;
+  end;
 
-  -- no room credit yet (needs 50 points)
+  -- No room credit yet
   begin
     perform public.claim_room('shoe_room');
     assert false, 'claim should fail without credit';
@@ -63,18 +126,24 @@ select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-00000000000b
 do $$
 declare n int;
 begin
-  select count(*) into n from public.garments;      assert n = 0, 'bob cannot see alice garments';
-  select count(*) into n from public.reward_ledger; assert n = 0, 'bob cannot see alice rewards';
-  select count(*) into n from public.profiles;      assert n = 1, 'bob sees only his profile';
+  select count(*) into n from public.garments;             assert n = 0, 'bob cannot see alice garments';
+  select count(*) into n from public.reward_ledger;        assert n = 0, 'bob cannot see alice rewards';
+  select count(*) into n from public.garment_fingerprints; assert n = 0, 'bob cannot see alice fingerprints';
+  select count(*) into n from public.profiles;             assert n = 1, 'bob sees only his profile';
 
   update public.garments set name = 'hacked';
-  get diagnostics n = row_count;                    assert n = 0, 'bob cannot update alice garments';
+  get diagnostics n = row_count;                           assert n = 0, 'bob cannot update alice garments';
 
-  -- cannot attach Alice's garment to his own outfit (composite FK)
+  -- Alice's fingerprints do not affect Bob's rewards
+  insert into public.garments (category, source, image_original_path, content_hash)
+  values ('shoes', 'flat', '00000000-0000-0000-0000-00000000000b/x/original.webp', repeat('a', 64));
+  select item_points into n from public.reward_summary;    assert n = 1, 'fingerprints are per user';
+
+  -- Cannot attach Alice's garment to his own outfit (composite FK)
   insert into public.outfits (id) values ('00000000-0000-0000-0000-0000000000f1');
   begin
     insert into public.outfit_items (outfit_id, garment_id, slot)
-    values ('00000000-0000-0000-0000-0000000000f1', '00000000-0000-0000-0000-0000000000e1', 'top');
+    values ('00000000-0000-0000-0000-0000000000f1', '00000000-0000-0000-0000-0000000000e2', 'top');
     assert false, 'bob must not reference alice garment';
   exception when foreign_key_violation then null;
   end;
@@ -100,11 +169,11 @@ begin
   end;
 end $$;
 
--- ---------- room unlock with enough points (as Alice) ----------
+-- ---------- room unlock: 5 stars = 1 room, stars not spent (as Alice) ----------
 reset role;
 insert into public.garments (user_id, category, name, source)
 select '00000000-0000-0000-0000-00000000000a', 'accessory', 'Fictional Item ' || g, 'manual'
-from generate_series(1, 40) g;   -- total 52 points => 5 stars => 1 credit
+from generate_series(1, 43) g;   -- 7 + 43 = 50 points => 5 stars => 1 room credit
 
 set local role authenticated;
 select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-00000000000a', true);
@@ -112,8 +181,10 @@ select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-00000000000a
 do $$
 declare n int;
 begin
+  select stars into n from public.reward_summary;          assert n = 5, '50 points = 5 stars';
   perform public.claim_room('shoe_room');
-  select count(*) into n from public.rooms;  assert n = 2, 'one room claimed';
+  select count(*) into n from public.rooms;                assert n = 2, 'one room claimed';
+  select stars into n from public.reward_summary;          assert n = 5, 'unlocking does not spend stars';
   begin
     perform public.claim_room('jewelry_room');
     assert false, 'second claim must fail (milestone already used)';

@@ -16,11 +16,12 @@
 
 | # | 操作 | 说明 |
 |---|---|---|
+| H0 | 在 Mac 上安装 Node.js 26 | 与现有 Node 22 **并存**，不需要卸载；可以和 G老师、Cursor 一起选择安装方式（见 ADR-0011） |
 | H1 | 审核并合并本交接 PR | 合并后 Cursor 才开始 M0 |
 | H2 | 开启 GitHub 免费安全功能 | 仓库 Settings → Advanced Security（或 Code security）：开启 Secret Protection / Secret scanning、Push protection、Dependabot alerts |
 | H3 | 为 `main` 设置规则集 | Settings → Rules → Rulesets → New branch ruleset：目标 `main`；勾选 “Require a pull request before merging”、“Block force pushes”；M0 的 CI 合并后再加 “Require status checks to pass” |
 | H4 | 创建 Supabase 账号和 **dev** 项目 | 免费计划，不绑卡。项目名建议 `wear-or-where-dev`。prod 项目等到 M2 再建 |
-| H5 | 在 dev 项目中关闭公开注册，手动添加自己的账号 | Authentication → Sign In / Providers：关闭 “Allow new users to sign up”；Users → Add user |
+| H5 | 在 dev 项目中关闭公开注册，手动添加自己的账号（用注册 Supabase 时的同一个邮箱，见 security.md §2） | Authentication → Sign In / Providers：关闭 “Allow new users to sign up”；Users → Add user |
 | H6 | 修改登录邮件模板以显示验证码 | Authentication → Emails → Magic Link 模板中加入 `{{ .Token }}`（Cursor 实现时会按当时文档确认具体位置） |
 | H7 | 把 dev 项目的 URL、publishable key、secret key 填入本地 `.env.local` | **不要发到聊天里，不要提交到 GitHub** |
 | H8 | 批准把初始迁移应用到 dev 项目 | 在 M0-07 的 PR 中回复确认 |
@@ -33,11 +34,11 @@
 
 - 使用当时稳定版的 Next.js（App Router、TypeScript、Tailwind、ESLint、`src/` 目录、npm）。
 - ⚠️ `create-next-app` 会拒绝在非空目录中运行（仓库里已有 `AGENTS.md`、`CLAUDE.md`、`docs/`、`supabase/`、`.cursor/`、`.env.example`、`.gitignore`）。请在**临时目录**生成项目，再把文件移入仓库，并**合并**而不是覆盖已有的 `.gitignore`、`README.md`、`AGENTS.md`、`CLAUDE.md`。如果生成器自带 `AGENTS.md` / `CLAUDE.md`，把其中有用的内容合并进现有文件，在 PR 中说明。
-- 在 `package.json` 中固定 Node 版本（`engines`），并添加 `.nvmrc`（使用当时的 Active LTS）。
+- **Node.js 26 LTS**（见 [ADR-0011](../architecture/adr/0011-nodejs-26-lts.md)）：开工前确认 Cursor Cloud 环境为 Node 26，并在 PR 中贴出 `node -v` 和 `npm -v`；添加 `.nvmrc`（内容 `26`）和 `package.json` 的 `"engines": { "node": "26.x" }`。**不要求、也不要尝试卸载** Muxi 电脑上现有的 Node 22；如需帮 Muxi 配置本地 Node 26，先提出方案（与 22 并存）并经确认。
 - 锁定依赖版本（提交 `package-lock.json`）。
 - 脚本：`dev`、`build`、`start`、`lint`、`typecheck`（`tsc --noEmit`）、`test`、`format`、`licenses:check`。
 
-**验收**：`npm ci && npm run lint && npm run typecheck && npm run build` 全部通过；已有文档文件内容未丢失。
+**验收**：在 Node 26 下 `npm ci && npm run lint && npm run typecheck && npm run build` 全部通过；`package-lock.json` 由 Node 26 自带的 npm 生成；已有文档文件内容未丢失。
 
 ### M0-02 代码规范与目录骨架
 
@@ -80,7 +81,11 @@
 - 请求拦截（Next.js 16 为 `src/proxy.ts`；如果初始化的版本仍使用 `middleware.ts`，以版本为准并在 PR 中说明）：未登录访问任何页面或接口 → 跳转 `/login`；刷新会话 Cookie。
 - `src/server/auth/allowlist.ts`：检查当前用户邮箱是否在 `ALLOWED_EMAILS` 中，不在则退出登录并显示“无权限”。
 - 退出登录：`signOut` + 清除应用的 localStorage / Cache Storage / IndexedDB（为 M2 的 PWA 做准备）+ 跳转 `/login`。
-- 错误提示考虑 Supabase 默认邮件服务**每小时 2 封**的限制（显示“请稍后再试”而不是技术错误）。
+- 考虑 Supabase 默认邮件服务的限制（见 [security.md §2](../architecture/security.md)）：
+  - 发送验证码后，按钮显示倒计时，防止连续点击；
+  - 达到发送上限时显示友好的中英文提示（“验证码发送太频繁，请稍后再试”），而不是技术错误；
+  - 登录页说明“请使用 Supabase 组织成员邮箱”（只在 dev 环境显示）。
+- 会话自动续期：使用 `@supabase/ssr` 推荐的 Cookie 刷新方式，正常使用中不需要反复登录。
 - 日志中不得打印邮箱、验证码或 token。
 
 **验收**：
@@ -94,7 +99,7 @@
 依赖：H8（Muxi 批准后才能对 dev 执行）。
 
 - `npx supabase init`（只生成 `supabase/config.toml`，**不要覆盖**已有的 `migrations/` 和 `tests/`）。
-- 用 Supabase CLI 关联 **dev** 项目，`supabase db push` 应用 `20261220000000_init.sql`。
+- 用 Supabase CLI（通过 `npx supabase`，不全局安装）关联 **dev** 项目，`supabase db push` 应用 `20261220000000_init.sql`。
 - 在 dev 上运行 `supabase/tests/rls_and_rewards_test.sql`（整个脚本在事务中执行并回滚，不留下数据）。
 - 在 README 或 `docs/handoff/` 中补充“如何运行数据库测试”的说明。
 - 如果迁移在真实 Supabase 上报错（例如权限、默认授权与本地模拟环境不同），**不要随意改动安全相关语句**，在 PR 中说明错误，由 Claude 审查修正。
@@ -110,7 +115,7 @@
 
 ### M0-09 CI 与许可证检查
 
-- `.github/workflows/ci.yml`：在 PR 和推送到 `main` 时运行 `npm ci`、`lint`、`typecheck`、`test`、`build`、`licenses:check`。
+- `.github/workflows/ci.yml`：使用 `actions/setup-node` 的 `node-version-file: .nvmrc`（Node 26）；在 PR 和推送到 `main` 时运行 `npm ci`、`lint`、`typecheck`、`test`、`build`、`licenses:check`。
 - CI **不需要任何密钥**：构建时用占位的公开环境变量（例如 `https://example.supabase.co`），不连接真实数据库。
 - `licenses:check`：使用 `license-checker-rseidelsohn`（BSD-3-Clause）或同类工具，按 [ADR-0007](../architecture/adr/0007-license-policy.md) 的白名单检查生产依赖；遇到禁止类许可证时失败。
 - 只使用 GitHub 官方 Action（如 `actions/checkout`、`actions/setup-node`），并固定主版本。

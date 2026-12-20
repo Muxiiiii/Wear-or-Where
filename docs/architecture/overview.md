@@ -49,6 +49,7 @@ flowchart LR
 
 | 层 | 选择 | 许可证 | 备注 |
 |---|---|---|---|
+| 运行时 | Node.js 26 LTS（npm 随附） | MIT | 本地、Cursor Cloud、CI、Vercel 统一，见 ADR-0011 |
 | 框架 | Next.js（App Router）+ React + TypeScript | MIT | 初始化时使用当时的稳定版并锁定版本 |
 | 样式 | Tailwind CSS（+ 按需复制 shadcn/ui 组件） | MIT | |
 | 国际化 | next-intl（不使用 URL 语言前缀） | MIT | 语言存 cookie + profiles |
@@ -83,6 +84,7 @@ Wear-or-Where/
 ├── README.md
 ├── .cursor/rules/            # Cursor 规则：指向 AGENTS.md
 ├── .env.example              # 环境变量模板（无真实值）
+├── .nvmrc                    # Node.js 版本：26
 ├── .github/workflows/ci.yml  # lint · typecheck · test · build · 许可证检查
 ├── docs/
 │   ├── README.md             # 文档地图
