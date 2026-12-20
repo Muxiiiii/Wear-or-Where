@@ -108,6 +108,31 @@ create trigger garments_set_updated_at
   before update on public.garments
   for each row execute function public.set_updated_at();
 
+-- Stable item identity: id, user_id and created_at never change after
+-- creation, for ANY role (column grants already stop clients; this also
+-- protects against server code or manual SQL mistakes). Reward ledger and
+-- fingerprints reference garments.id without a foreign key, so an id change
+-- would silently break the link — hence the hard stop.
+create or replace function public.garments_identity_immutable()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if new.id is distinct from old.id
+     or new.user_id is distinct from old.user_id
+     or new.created_at is distinct from old.created_at then
+    raise exception 'garment identity (id, user_id, created_at) cannot be changed'
+      using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+
+create trigger garments_identity_immutable
+  before update on public.garments
+  for each row execute function public.garments_identity_immutable();
+
 -- -----------------------------------------------------------------------------
 -- 3. outfits / outfit_items / feedback
 -- -----------------------------------------------------------------------------
@@ -438,7 +463,7 @@ create table public.ai_usage (
   model               text,
   task                text not null check (task ~ '^[a-z0-9_]{1,40}$'),
   status              text not null check (status in (
-                        'ok', 'cache_hit', 'error', 'fallback',
+                        'reserved', 'ok', 'cache_hit', 'error', 'fallback',
                         'blocked_budget', 'blocked_limit', 'blocked_privacy')),
   input_tokens        int not null default 0 check (input_tokens >= 0),
   output_tokens       int not null default 0 check (output_tokens >= 0),
@@ -504,14 +529,30 @@ alter table public.weather_cache enable row level security;
 alter table public.ai_usage      enable row level security;
 alter table public.ai_results    enable row level security;
 
--- Start from zero: the anonymous role gets nothing anywhere.
+-- Start from zero. Supabase's default privileges grant every new table and
+-- function in `public` to anon, authenticated and service_role, and every
+-- function in `public` is callable as an RPC through the Data API. So:
+--   * anon gets nothing anywhere;
+--   * NO role can execute our functions unless granted explicitly below
+--     (trigger functions do not need EXECUTE to fire; SECURITY DEFINER
+--     helpers called by them run as the owner);
+--   * future functions/tables created by the migration role are not
+--     auto-exposed either: each new RPC or table must be granted on purpose.
 revoke all on all tables    in schema public from anon;
-revoke all on all functions in schema public from anon, public;
+revoke all on all functions in schema public from public, anon, authenticated, service_role;
+alter default privileges in schema public revoke execute on functions from public, anon, authenticated, service_role;
+alter default privileges in schema public revoke all on tables from anon;
 
 -- Signed-in user: table privileges (RLS below still filters rows).
 revoke all on all tables in schema public from authenticated;
 grant select, update                 on public.profiles      to authenticated;
-grant select, insert, update, delete on public.garments      to authenticated;
+grant select, insert, delete         on public.garments      to authenticated;
+-- Column-level UPDATE: everything except id, user_id and created_at
+-- (stable item identity; see also garments_identity_immutable trigger).
+grant update (category, subcategory, name, colors, warmth, temp_min_c, temp_max_c,
+              tags, source, image_original_path, image_cutout_path, image_thumb_path,
+              content_hash, phash, attributes_source, archived_at)
+                                     on public.garments      to authenticated;
 grant select, insert, update, delete on public.outfits       to authenticated;
 grant select, insert, update, delete on public.outfit_items  to authenticated;
 grant select, insert, delete         on public.feedback      to authenticated;
@@ -524,8 +565,12 @@ grant select                         on public.ai_usage      to authenticated;
 grant select                         on public.ai_results    to authenticated;
 -- weather_cache: no grants. Server code uses service_role.
 
-grant execute on function public.claim_room(text)  to authenticated;
-grant execute on function public.reward_rules()    to authenticated;  -- used by reward_summary
+-- The ONLY functions a signed-in client may call:
+grant execute on function public.claim_room(text)  to authenticated;  -- RPC: unlock next room
+grant execute on function public.reward_rules()    to authenticated;  -- read-only constants, used by reward_summary
+-- Everything else (record_garment_fingerprints, garment_attrs_hash,
+-- award_new_garment, track_garment_edit, handle_new_user, set_updated_at)
+-- is internal and not callable by any client role.
 
 -- profiles
 create policy profiles_select_own on public.profiles

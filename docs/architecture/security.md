@@ -11,7 +11,7 @@
 | 有人拿到公开的 Supabase 地址和公开 key 直接查数据库 | RLS：未登录（anon）没有任何表权限；登录后只能看到自己的行 |
 | 有人猜到图片路径 | 私有存储桶 + 路径以 `user_id` 开头的存储策略 + 短时效签名链接 |
 | 密钥或私人数据进入公开仓库 | `.gitignore`、GitHub Push Protection / Secret Scanning、审查清单 |
-| 私人照片被第三方 AI 用于训练 | AI 默认关闭；免费 AI 只用虚构测试图片；发送真实数据需 Muxi 批准 |
+| 私人数据被第三方 AI 用于训练 | AI 默认关闭；免费层只用 `test_fixture`；向付费层发送真实数据需 Muxi 批准 |
 | 退出登录后从手机缓存看到数据 | 不缓存私人数据；退出时清除缓存 |
 | 意外产生费用 | 全部免费计划、不绑卡；AI 预算在服务端强制执行 |
 
@@ -68,8 +68,10 @@ Supabase 正在用 **publishable key**（`sb_publishable_…`）和 **secret key
 - 每张表都 `enable row level security`，并 `revoke all … from anon`。
 - 策略统一写成 `user_id = (select auth.uid())`（加 `select` 是 Supabase 推荐的性能写法）。
 - `security definer` 函数（奖励触发器、`claim_room`、新用户初始化）都设置 `search_path = ''`，并在需要时检查 `auth.uid()`。
-- Supabase 会给 `public` 下的新表默认授予 anon 权限，所以**每个新迁移都要显式 revoke**——这是审查重点。
-- 测试：`supabase/tests/rls_and_rewards_test.sql` 用两个虚构用户验证“看不到别人的数据”“anon 什么都读不到”“不能直接写奖励流水”等。**只在本地或 dev 执行，不在 prod 执行。**
+- **函数最小权限**：Supabase 默认把 `public` 下的新表和新函数授权给 `anon`、`authenticated`、`service_role`，而且 `public` 下的函数都能通过 Data API 当作 RPC 调用。迁移因此撤销**所有角色**对全部函数的执行权限，只给 `authenticated` 开放 `claim_room()`（领取房间）和 `reward_rules()`（只读常量）。`record_garment_fingerprints` 等内部函数只能由触发器调用。迁移还修改了默认授权，之后新建的函数和表不会自动对客户端开放，**每个新 RPC 或新表都必须显式授权**——这是审查重点。
+- **物品身份不可变**：`garments.id`、`user_id`、`created_at` 创建后不能修改。客户端没有这几列的更新权限，另有触发器对任何角色（包括服务端）拒绝修改，保证奖励记录和指纹始终指向同一件物品。
+- 测试：`supabase/tests/rls_and_rewards_test.sql` 用虚构用户验证“看不到别人的数据”“anon 什么都读不到”“只有两个函数可被客户端调用”“物品身份不可改”“不能直接写奖励”等。运行方法见 [`supabase/tests/README.md`](../../supabase/tests/README.md)。**只在本地或 dev 执行，不在 prod 执行。**
+- **白名单只在 App 层检查**：数据库本身不知道 `ALLOWED_EMAILS`。由于关闭了注册，正常情况下项目里只有 Muxi 一个用户；即使存在其他用户，RLS 也保证他只能看到自己的（空）数据。M0-07 会在真实环境中直接调用 Data API 验证这一点。如果将来需要，可以再加数据库层面的白名单（需单独评估）。
 
 ## 4. 照片与 Storage
 
@@ -127,12 +129,13 @@ PWA 让 App 可以“添加到主屏幕”。风险是 Service Worker 可能把�
 
 ## 8. AI 与第三方数据
 
-详见 [`ai-service-layer.md`](ai-service-layer.md)。核心：
+完整规则见 [`ai-service-layer.md` §4](ai-service-layer.md)（唯一完整版本）。摘要：
 
 - AI 默认关闭；关闭时 App 功能完整。
-- **Gemini 免费层的数据会被 Google 用于改进产品，并可能经人工审阅**，官方条款明确建议不要提交敏感或个人信息（来源：[Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms_preview)，2026-12-20 核实）。因此免费层只允许使用仓库中的**虚构测试图片**。
-- 发送真实照片前需要 Muxi 明确批准，并且应使用条款写明“不用 API 数据训练”的付费服务。
-- 永不发送：位置、邮箱、姓名、家庭地址、其他照片元数据。
+- **免费层（包括 Gemini 免费层）只允许使用 `test_fixture`，即虚构的或经 Muxi 确认的非敏感测试数据。真实个人数据在任何设置下都不发送到免费层。向付费层发送真实个人数据，需要 Muxi 明确批准。**
+- 原因：Gemini 免费层的数据可能被 Google 用于改进产品并经人工审阅，官方条款建议不要提交敏感或个人信息（[Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms_preview)，2026-12-20 核实）。
+- 数据的敏感度由服务端按数据来源判定，不接受客户端声明。
+- 任何模式下都不发送：位置、邮箱、姓名、家庭地址、照片元数据。
 
 ## 9. 安全检查表（每个阶段验收时使用）
 
@@ -140,6 +143,8 @@ PWA 让 App 可以“添加到主屏幕”。风险是 Service Worker 可能把�
 - [ ] 非白名单邮箱无法登录（dev 项目用虚构测试账号验证）
 - [ ] RLS 测试脚本在 dev 上通过
 - [ ] anon key 直接查询任何表都返回空或权限错误
+- [ ] 只有 `claim_room`、`reward_rules` 可被 `authenticated` 调用（真实环境查询）
+- [ ] 非白名单测试用户通过 Data API 看不到任何他人数据，也不能修改物品身份
 - [ ] 图片只能通过签名链接访问，链接过期后失效
 - [ ] 永久删除后，存储桶中对应文件确实不存在
 - [ ] 上传后的图片不含 EXIF / GPS

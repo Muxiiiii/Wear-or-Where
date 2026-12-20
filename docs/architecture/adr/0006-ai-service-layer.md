@@ -12,7 +12,8 @@
 - 业务代码只调用 `runAiTask(task, input)`，收到 `ok` 或 `fallback`；fallback 时使用规则逻辑。
 - 输出统一用 Zod schema + `schema_version`；模型名来自配置；价格来自 `config/ai-pricing.json`。
 - 服务端执行：开关、隐私、缓存、次数、预算检查；当前预算 0 时付费供应商一律拒绝。
-- Gemini 免费层只使用虚构测试图片（其数据可能被用于训练）。
+- 隐私：**免费层（包括 Gemini 免费层）只允许使用 `test_fixture`，即虚构的或经 Muxi 确认的非敏感测试数据。真实个人数据在任何设置下都不发送到免费层。向付费层发送真实个人数据，需要 Muxi 明确批准。** 敏感度由服务端按数据来源判定（完整规则见 [ai-service-layer.md §4](../ai-service-layer.md)）。
+- 预算检查采用“预留 → 结算”，M5 实现时必须通过并发测试。
 
 ## 后果
 - 换供应商只需新增一个 provider 文件。

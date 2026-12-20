@@ -1,6 +1,7 @@
 -- =============================================================================
 -- RLS + reward rules smoke test (plain SQL, no extensions needed)
 -- -----------------------------------------------------------------------------
+-- How to run (local Postgres, Supabase CLI or dev project): supabase/tests/README.md
 -- Run ONLY against a local or *dev* database, never prod:
 --   psql "$DEV_DB_URL" -v ON_ERROR_STOP=1 -f supabase/tests/rls_and_rewards_test.sql
 -- Everything runs inside one transaction and is rolled back at the end.
@@ -14,6 +15,27 @@ insert into auth.users (id, email) values
   ('00000000-0000-0000-0000-00000000000a', 'alice@example.test'),
   ('00000000-0000-0000-0000-00000000000b', 'bob@example.test'),
   ('00000000-0000-0000-0000-00000000000c', 'carol@example.test');
+
+-- ---------- function privileges (least privilege) ----------
+-- Only claim_room (RPC) and reward_rules (read-only constants) may be executed
+-- by a client role. Every other function in `public` is internal.
+do $$
+declare bad text;
+begin
+  select string_agg(p.proname || ' -> ' || r.rolname, ', ') into bad
+  from pg_proc p
+  join pg_namespace n on n.oid = p.pronamespace and n.nspname = 'public'
+  cross join (values ('anon'), ('authenticated'), ('service_role')) as r(rolname)
+  where has_function_privilege(r.rolname, p.oid, 'execute')
+    and not (r.rolname = 'authenticated' and p.proname in ('claim_room', 'reward_rules'));
+  assert bad is null, 'unexpected EXECUTE grants: ' || coalesce(bad, '');
+
+  -- anon cannot read any table or view in public
+  select string_agg(c.relname, ', ') into bad
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace and n.nspname = 'public'
+  where c.relkind in ('r', 'v') and has_table_privilege('anon', c.oid, 'select');
+  assert bad is null, 'anon can read: ' || coalesce(bad, '');
+end $$;
 
 -- ---------- act as Alice ----------
 set local role authenticated;
@@ -96,6 +118,46 @@ begin
   insert into public.garments (category, colors, source) values ('scarf', array['red'], 'manual');
   select item_points into n from public.reward_summary;    assert n = 7, 'unnamed items are not matched';
 
+  -- Stable identity: id / user_id cannot be changed by the client
+  begin
+    update public.garments set id = gen_random_uuid() where id = '00000000-0000-0000-0000-0000000000e2';
+    assert false, 'client must not change garment id';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    update public.garments set user_id = '00000000-0000-0000-0000-00000000000b'
+     where id = '00000000-0000-0000-0000-0000000000e2';
+    assert false, 'client must not change garment owner';
+  exception when insufficient_privilege then null;
+  end;
+
+  -- Editing keeps identity and the ledger / fingerprint links intact
+  update public.garments set name = 'Edited Twin', colors = array['grey'], content_hash = repeat('d', 64)
+   where id = '00000000-0000-0000-0000-0000000000e2';
+  select count(*) into n from public.reward_ledger
+   where garment_id = '00000000-0000-0000-0000-0000000000e2' and points = 1;
+  assert n = 1, 'edited item keeps exactly one reward row';
+  select count(*) into n from public.garment_fingerprints
+   where garment_id = '00000000-0000-0000-0000-0000000000e2'
+     and kind = 'attrs_sha256';
+  assert n = 2, 'old and new attribute fingerprints both linked to the same id';
+  select count(*) into n from public.garment_fingerprints
+   where garment_id = '00000000-0000-0000-0000-0000000000e2'
+     and kind = 'photo_sha256' and value = repeat('d', 64);
+  assert n = 1, 'new photo fingerprint linked to the same id';
+
+  -- Internal helper functions are not callable by the client
+  begin
+    perform public.record_garment_fingerprints(g) from public.garments g limit 1;
+    assert false, 'record_garment_fingerprints must not be callable';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform public.garment_attrs_hash('top', null, 'x', array['red']);
+    assert false, 'garment_attrs_hash must not be callable';
+  exception when insufficient_privilege then null;
+  end;
+
   -- Client cannot write the ledger or fingerprints directly
   begin
     insert into public.reward_ledger (user_id, garment_id, points, reason)
@@ -122,6 +184,19 @@ begin
   exception when raise_exception then null;
   end;
 end $$;
+
+-- ---------- identity is immutable even for privileged roles ----------
+reset role;
+do $$
+begin
+  begin
+    update public.garments set id = gen_random_uuid() where id = '00000000-0000-0000-0000-0000000000e2';
+    assert false, 'even the owner role must not change garment id';
+  exception when insufficient_privilege then null;
+  end;
+end $$;
+set local role authenticated;
+select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-00000000000a', true);
 
 -- ---------- act as Bob ----------
 select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-00000000000b', true);

@@ -85,26 +85,53 @@
   - 发送验证码后，按钮显示倒计时，防止连续点击；
   - 达到发送上限时显示友好的中英文提示（“验证码发送太频繁，请稍后再试”），而不是技术错误；
   - 登录页说明“请使用 Supabase 组织成员邮箱”（只在 dev 环境显示）。
-- 会话自动续期：使用 `@supabase/ssr` 推荐的 Cookie 刷新方式，正常使用中不需要反复登录。
 - 日志中不得打印邮箱、验证码或 token。
+
+**SSR Cookie 与会话：实现前先核对官方文档**
+
+实现前阅读当时的 [Supabase Next.js 服务端登录文档](https://supabase.com/docs/guides/auth/server-side/nextjs)，并在 PR 中写明核对日期和与下列要点的差异。以下是 2026-12-20 核对的要点：
+
+- Cookie 适配器只使用 `getAll()` / `setAll()`。在 Server Components 中写 Cookie 可能失败，按文档用 try/catch 忽略（由请求拦截层负责刷新）。
+- 请求拦截层调用 `supabase.auth.getClaims()` 刷新并校验会话，把刷新后的 Cookie 同时写到请求和响应上，并**原样返回**文档中的 `supabaseResponse`（如需返回其他响应，先复制 Cookie 和缓存头）。
+- 服务端保护页面和数据时用 `getClaims()`（校验 JWT 签名）；需要最新用户信息时用 `getUser()`。**不要在服务端信任 `getSession()`。**
+- 带 `Set-Cookie` 的响应不能被共享缓存：按文档设置缓存头，登录后页面不使用静态缓存（ISR）。
+- Next.js 16 使用 `proxy.ts`；Next.js 15 及以前使用 `middleware.ts`。用错文件名时，会话不会刷新，用户会被意外退出。
 
 **验收**：
 - Muxi 能用自己的邮箱收到验证码并登录。
 - 未登录访问 `/` 和任意 `/api/*` 都被拦截。
-- 用一个**不在白名单**的虚构测试账号（仅在 dev 项目中由 Muxi 创建，测试后删除）无法进入首页。
+- 用一个**不在白名单**的虚构测试账号（仅在 dev 项目中创建，测试后删除）无法进入首页。
 - 退出登录后，浏览器后退按钮看不到登录后的内容。
+- 会话续期：把 dev 项目的 JWT 有效期临时调短（或等待过期）后刷新页面，仍保持登录且 Cookie 被更新；测试后恢复设置。
+- PR 中附上实际的 Cookie 名称、属性（HttpOnly、Secure、SameSite、Path）截图或说明，并确认响应中没有把会话写进可被共享缓存的页面。
 
-### M0-07 数据库迁移与 RLS 测试
+### M0-07 数据库迁移、函数权限与 RLS 测试
 
 依赖：H8（Muxi 批准后才能对 dev 执行）。
 
+- 先在本地运行数据库测试（[`supabase/tests/README.md`](../../supabase/tests/README.md) 方式 A 或 B），确认通过后再申请对 dev 执行。
 - `npx supabase init`（只生成 `supabase/config.toml`，**不要覆盖**已有的 `migrations/` 和 `tests/`）。
-- 用 Supabase CLI（通过 `npx supabase`，不全局安装）关联 **dev** 项目，`supabase db push` 应用 `20261220000000_init.sql`。
-- 在 dev 上运行 `supabase/tests/rls_and_rewards_test.sql`（整个脚本在事务中执行并回滚，不留下数据）。
-- 在 README 或 `docs/handoff/` 中补充“如何运行数据库测试”的说明。
+- 用 Supabase CLI（通过 `npx supabase`，不全局安装）关联 **dev** 项目，`supabase db push` 应用迁移。
+- 在 dev 上运行 `supabase/tests/rls_and_rewards_test.sql`（方式 C；整个脚本在事务中执行并回滚，不留下数据）。
+- **真实环境中的函数权限检查**（在 dev 的 SQL 编辑器中执行，把结果贴到 PR）：
+  ```sql
+  select p.proname,
+         has_function_privilege('anon', p.oid, 'execute')          as anon,
+         has_function_privilege('authenticated', p.oid, 'execute') as authenticated,
+         has_function_privilege('service_role', p.oid, 'execute')  as service_role
+  from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+  where n.nspname = 'public' order by 1;
+  ```
+  预期：只有 `claim_room` 和 `reward_rules` 对 `authenticated` 为 true，其余全部为 false。
+- **默认授权是否生效**：在 dev 上临时创建一个测试函数（`create function public.zz_probe() returns int language sql as 'select 1';`），用上面的查询确认它对 anon / authenticated 不可执行，然后删除它。
+- **非白名单用户直接访问 Supabase Data API**（不经过 App）：
+  1. 用一个本地脚本（只在本机运行，使用 dev 的 secret key，脚本不提交密钥）创建虚构测试用户 `probe@example.test`，用 `auth.admin.generateLink` 取得登录令牌并换取会话，不需要收邮件。
+  2. 用该用户的 JWT 直接调用 Data API（REST），确认：读 `garments`、`reward_ledger`、`garment_fingerprints` 只能得到自己的空结果，看不到 Muxi 的任何数据；写 `reward_ledger` / `garment_fingerprints` 被拒绝；`rpc/record_garment_fingerprints` 等内部函数不可调用；修改 `garments.id` / `user_id` 被拒绝；读取 `wardrobe` 桶中别人的路径失败。
+  3. 只用 publishable / anon key、不带用户 JWT 时，所有表都读不到数据。
+  4. 测试后删除测试用户，并在 PR 中贴出每项结果（不贴任何密钥或真实数据）。
 - 如果迁移在真实 Supabase 上报错（例如权限、默认授权与本地模拟环境不同），**不要随意改动安全相关语句**，在 PR 中说明错误，由 Claude 审查修正。
 
-**验收**：迁移成功；测试输出 `ALL RLS/REWARD TESTS PASSED`；Supabase 控制台显示所有表的 RLS 均已启用；`wardrobe` 存储桶为私有。
+**验收**：迁移成功；dev 上测试输出 `ALL RLS/REWARD TESTS PASSED`；函数权限查询结果符合预期；Data API 探测全部符合预期；Supabase 控制台显示所有表的 RLS 均已启用；`wardrobe` 存储桶为私有；本地测试按 README 可以复现。
 
 ### M0-08 PWA 清单（不含 Service Worker）
 
@@ -116,6 +143,7 @@
 ### M0-09 CI 与许可证检查
 
 - `.github/workflows/ci.yml`：使用 `actions/setup-node` 的 `node-version-file: .nvmrc`（Node 26）；在 PR 和推送到 `main` 时运行 `npm ci`、`lint`、`typecheck`、`test`、`build`、`licenses:check`。
+- CI 中增加数据库测试任务：使用 GitHub Actions 的 `postgres` 服务容器（与 Supabase 相同的大版本），运行 `bash supabase/tests/local/run.sh`。不连接任何 Supabase 项目。
 - CI **不需要任何密钥**：构建时用占位的公开环境变量（例如 `https://example.supabase.co`），不连接真实数据库。
 - `licenses:check`：使用 `license-checker-rseidelsohn`（BSD-3-Clause）或同类工具，按 [ADR-0007](../architecture/adr/0007-license-policy.md) 的白名单检查生产依赖；遇到禁止类许可证时失败。
 - 只使用 GitHub 官方 Action（如 `actions/checkout`、`actions/setup-node`），并固定主版本。
@@ -134,7 +162,8 @@
 - [ ] M0-01 至 M0-10 全部合并
 - [ ] 本地：登录 → 中英切换 → 退出，流程正常
 - [ ] CI 全绿，并已设为 `main` 的必需检查
-- [ ] dev 数据库迁移完成，RLS 测试通过
+- [ ] 本地数据库测试可按 `supabase/tests/README.md` 复现并通过
+- [ ] dev 数据库迁移完成；RLS、函数权限、Data API 探测在真实环境中通过
 - [ ] [`security.md` §9](../architecture/security.md) 中适用于 M0 的检查项通过（登录拦截、白名单、RLS、密钥不在打包产物中、Secret Scanning 已开启）
 - [ ] 仓库中没有密钥、真实个人数据
 - [ ] Claude 完成全部 PR 的代码审查
