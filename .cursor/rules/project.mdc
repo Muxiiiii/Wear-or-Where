@@ -1,0 +1,10 @@
+---
+description: Wear or Where? project rules — always read AGENTS.md first
+alwaysApply: true
+---
+
+Before any work in this repository, read and follow `AGENTS.md` at the repository root.
+It is the single source of truth for collaboration rules, privacy rules, technical rules and license policy.
+
+Your current task list and acceptance criteria are in `docs/handoff/` (start with the latest milestone file).
+Architecture: `docs/architecture/overview.md`. Do not expand product scope; propose changes in the PR first.
