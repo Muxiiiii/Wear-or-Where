@@ -89,7 +89,7 @@
 目标是保留未来**闭源商业化**的可能。代码、模型权重、美术素材**分别**核实许可证。
 
 - ✅ 默认允许：MIT、Apache-2.0、BSD-2-Clause、BSD-3-Clause、ISC、0BSD、CC0-1.0、Unlicense、SIL OFL 1.1（字体）、CC-BY-4.0（仅限数据，如 caniuse-lite，需署名时按要求署名）
-- ⚠️ 需在 PR 中说明并经确认：MPL-2.0、LGPL、CC-BY（素材）、任何“自定义许可证”、任何 AI 生成素材
+- ⚠️ 需在 PR 中说明并经确认：MPL-2.0、LGPL、CC-BY（素材）、任何“自定义许可证”、任何 AI 生成素材（已确认的例外见 [ADR-0007](docs/architecture/adr/0007-license-policy.md)）
 - ❌ 禁止：GPL、AGPL、SSPL、BUSL、CC-BY-NC、“仅限非商业 / 仅限研究”的模型或素材（例如 `@imgly/background-removal`（AGPL）、BRIA RMBG（非商业））
 
 新增依赖时，在 PR 描述里写明名称、版本、许可证和用途。CI 中的许可证检查失败时，不得绕过。
