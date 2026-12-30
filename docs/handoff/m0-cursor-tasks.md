@@ -1,6 +1,6 @@
 # M0 开发任务清单 —— 项目地基（给 Cursor）
 
-> 状态：待 Muxi 审核本交接 PR 后开始 · 2026-12-20
+> 状态：进行中（交接 PR #1 已于 2026-12-20 合并） · 更新于 2026-12-30
 > 开工前必读：[`AGENTS.md`](../../AGENTS.md)、[`architecture/overview.md`](../architecture/overview.md)、[`architecture/security.md`](../architecture/security.md)
 
 ## M0 的目标
@@ -36,7 +36,7 @@
 - ⚠️ `create-next-app` 会拒绝在非空目录中运行（仓库里已有 `AGENTS.md`、`CLAUDE.md`、`docs/`、`supabase/`、`.cursor/`、`.env.example`、`.gitignore`）。请在**临时目录**生成项目，再把文件移入仓库，并**合并**而不是覆盖已有的 `.gitignore`、`README.md`、`AGENTS.md`、`CLAUDE.md`。如果生成器自带 `AGENTS.md` / `CLAUDE.md`，把其中有用的内容合并进现有文件，在 PR 中说明。
 - **Node.js 26 LTS**（见 [ADR-0011](../architecture/adr/0011-nodejs-26-lts.md)）：开工前确认 Cursor Cloud 环境为 Node 26，并在 PR 中贴出 `node -v` 和 `npm -v`；添加 `.nvmrc`（内容 `26`）和 `package.json` 的 `"engines": { "node": "26.x" }`。**不要求、也不要尝试卸载** Muxi 电脑上现有的 Node 22；如需帮 Muxi 配置本地 Node 26，先提出方案（与 22 并存）并经确认。
 - 锁定依赖版本（提交 `package-lock.json`）。
-- 脚本：`dev`、`build`、`start`、`lint`、`typecheck`（`tsc --noEmit`）、`test`、`format`、`licenses:check`。
+- 脚本：`dev`、`build`、`start`、`lint`、`typecheck`（`tsc --noEmit`）、`test`、`format`（`prettier --write .`）、`format:check`（`prettier --check .`）、`licenses:check`。
 
 **验收**：在 Node 26 下 `npm ci && npm run lint && npm run typecheck && npm run build` 全部通过；`package-lock.json` 由 Node 26 自带的 npm 生成；已有文档文件内容未丢失。
 
@@ -46,7 +46,7 @@
 - Prettier（与 ESLint 不冲突）。
 - 按 [`overview.md` §4](../architecture/overview.md) 只创建 M0 需要的目录：`src/app`、`src/components`、`src/core`、`src/lib`、`src/server`、`src/i18n`、`messages/`。**不要为后续阶段创建空目录或空文件。**
 
-**验收**：`npm run format -- --check` 通过；目录结构与文档一致。
+**验收**：`npm run format:check` 通过（不要用 `npm run format -- --check`：它会直接改写文件并返回成功）；目录结构与文档一致。
 
 ### M0-03 单元测试框架
 
@@ -80,7 +80,7 @@
 - `/login` 页面：输入邮箱 → 发送验证码（`signInWithOtp`，`shouldCreateUser: false`）→ 输入 6 位验证码（`verifyOtp`）→ 跳转首页。
 - 请求拦截（Next.js 16 为 `src/proxy.ts`；如果初始化的版本仍使用 `middleware.ts`，以版本为准并在 PR 中说明）：未登录访问任何页面或接口 → 跳转 `/login`；刷新会话 Cookie。
 - `src/server/auth/allowlist.ts`：检查当前用户邮箱是否在 `ALLOWED_EMAILS` 中，不在则退出登录并显示“无权限”。
-- 退出登录：`signOut` + 清除应用的 localStorage / Cache Storage / IndexedDB（为 M2 的 PWA 做准备）+ 跳转 `/login`。
+- 退出登录：`signOut` + 清除应用的 localStorage / Cache Storage / IndexedDB（为 M2 的 PWA 做准备）+ 用整页跳转（不是客户端路由跳转）回到 `/login`，以清除 Next.js 保留在浏览器内存中的页面。
 - 考虑 Supabase 默认邮件服务的限制（见 [security.md §2](../architecture/security.md)）：
   - 发送验证码后，按钮显示倒计时，防止连续点击；
   - 达到发送上限时显示友好的中英文提示（“验证码发送太频繁，请稍后再试”），而不是技术错误；
@@ -142,10 +142,10 @@
 
 ### M0-09 CI 与许可证检查
 
-- `.github/workflows/ci.yml`：使用 `actions/setup-node` 的 `node-version-file: .nvmrc`（Node 26）；在 PR 和推送到 `main` 时运行 `npm ci`、`lint`、`typecheck`、`test`、`build`、`licenses:check`。
+- `.github/workflows/ci.yml`：使用 `actions/setup-node` 的 `node-version-file: .nvmrc`（Node 26）；在 PR 和推送到 `main` 时运行 `npm ci`、`lint`、`format:check`、`typecheck`、`test`、`build`、`licenses:check`。
 - CI 中增加数据库测试任务：使用 GitHub Actions 的 `postgres` 服务容器（与 Supabase 相同的大版本），运行 `bash supabase/tests/local/run.sh`。不连接任何 Supabase 项目。
 - CI **不需要任何密钥**：构建时用占位的公开环境变量（例如 `https://example.supabase.co`），不连接真实数据库。
-- `licenses:check`：使用 `license-checker-rseidelsohn`（BSD-3-Clause）或同类工具，按 [ADR-0007](../architecture/adr/0007-license-policy.md) 的白名单检查生产依赖；遇到禁止类许可证时失败。
+- `licenses:check`：使用 `license-checker-rseidelsohn`（BSD-3-Clause）或同类工具，按 [ADR-0007](../architecture/adr/0007-license-policy.md) 的白名单检查生产依赖；遇到禁止类许可证时失败；已确认的例外按 ADR-0007 逐个包名列出。注意 `UNLICENSED`（未授权使用）不等于 `Unlicense`，不得放入白名单。
 - 只使用 GitHub 官方 Action（如 `actions/checkout`、`actions/setup-node`），并固定主版本。
 
 **验收**：PR 上 CI 全绿；故意加入一个 GPL 依赖时许可证检查失败（验证后移除）；Muxi 可以在规则集中把 CI 设为必须通过（H3）。
